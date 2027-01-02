@@ -1,200 +1,499 @@
-# twitter_sentiment_main.py
+
+import os
 import re
 import json
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
 import tensorflow as tf
+
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, confusion_matrix
+
+from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import Embedding, LSTM, Dense, Dropout
 from tensorflow.keras.preprocessing.text import Tokenizer
 from tensorflow.keras.preprocessing.sequence import pad_sequences
 
-# ---------------- Config ----------------
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+CSV_FILE = "Twitter_Data.csv"
+
 NUM_WORDS = 5000
 MAX_LEN = 100
 EPOCHS = 5
 BATCH_SIZE = 32
 
-# ---------------- Candidate column names ----------------
+RANDOM_STATE = 42
+
+MODEL_FILE = "sentiment_model.keras"
+TOKENIZER_FILE = "tokenizer_word_index.json"
+CONFIG_FILE = "config.json"
+
+LABELS = ["Negative", "Neutral", "Positive"]
+
+
+# =====================================================
+# REPRODUCIBILITY
+# =====================================================
+
+np.random.seed(RANDOM_STATE)
+tf.random.set_seed(RANDOM_STATE)
+
+
+# =====================================================
+# COLUMN DETECTION
+# =====================================================
+
 TEXT_CANDIDATES = [
-    "text", "Text", "Tweet", "tweet", "content", "review", "message"
+    "text", "tweet", "content", "review", "message"
 ]
+
 LABEL_CANDIDATES = [
-    "sentiment", "Sentiment", "category", "Category", "label", "Label", "target", "polarity"
+    "sentiment", "category", "label", "target", "polarity"
 ]
 
-# ---------------- Helpers ----------------
-def pick_column(df, candidates, kind):
-    """Pick the first matching column name from candidates; otherwise pick a reasonable fallback."""
-    for c in candidates:
-        if c in df.columns:
-            return c
-    if kind == "text":
-        obj_cols = [c for c in df.columns if df[c].dtype == "O"]
-        if obj_cols:
-            return obj_cols[0]
-    else:  # label
-        non_text = [c for c in df.columns if df[c].dtype != "O"]
-        if non_text:
-            return non_text[-1]
-        # Fallback: any column not obviously text-ish
-        others = [c for c in df.columns if c not in TEXT_CANDIDATES]
-        if others:
-            return others[-1]
-    raise ValueError(f"Could not auto-detect a {kind} column. CSV columns: {df.columns.tolist()}")
 
-def clean_text_series(s: pd.Series) -> pd.Series:
-    """Mirror inference-time cleaning."""
-    return (
-        s.astype(str)
-         .str.replace(r"[^a-zA-Z\s]", "", regex=True)
-         .str.lower()
-         .str.strip()
+def pick_column(df, candidates, kind):
+
+    columns = {str(c).strip().lower(): c for c in df.columns}
+
+    for candidate in candidates:
+        if candidate in columns:
+            return columns[candidate]
+
+    if kind == "text":
+
+        object_cols = df.select_dtypes(
+            include=["object", "string"]
+        ).columns.tolist()
+
+        if object_cols:
+            return object_cols[0]
+
+    raise ValueError(
+        f"Could not identify {kind} column. "
+        f"Available columns: {df.columns.tolist()}"
     )
 
-def map_labels(series: pd.Series):
-    """
-    Map labels to ints and return (y_int, label_names).
-    Handles:
-      - strings: negative/neutral/positive (case-insensitive) and common aliases
-      - ints: {-1,0,1} -> {0,1,2}, {0,2,4}->{0,1,2}, {0,1}->{0,1}
-      - generic numeric fallbacks
-    Drops rows with unknown labels.
-    """
-    if series.dtype == "O":
-        s = series.astype(str).str.strip().str.lower()
-        strict3 = {"negative": 0, "neutral": 1, "positive": 2}
-        strict2 = {"negative": 0, "positive": 1}
 
-        uniq = set(s.unique())
+# =====================================================
+# TEXT CLEANING
+# =====================================================
 
-        if uniq <= set(strict3.keys()):
-            y = s.map(strict3); labels = ["Negative", "Neutral", "Positive"]
-        elif uniq <= set(strict2.keys()):
-            y = s.map(strict2); labels = ["Negative", "Positive"]
+def clean_text(text):
+
+    if pd.isna(text):
+        return ""
+
+    text = str(text).lower()
+
+    # Remove URLs
+    text = re.sub(r"https?://\S+|www\.\S+", "", text)
+
+    # Remove mentions
+    text = re.sub(r"@\w+", "", text)
+
+    # Remove hashtag symbol but preserve words
+    text = text.replace("#", "")
+
+    # Remove special characters and numbers
+    text = re.sub(r"[^a-z\s]", " ", text)
+
+    # Remove extra spaces
+    text = re.sub(r"\s+", " ", text).strip()
+
+    return text
+
+
+# =====================================================
+# LABEL MAPPING
+# =====================================================
+
+def map_labels(series):
+
+    s = series.astype("string").str.strip().str.lower()
+
+    # Identify missing labels
+    valid_mask = s.notna() & (s != "")
+
+    s = s[valid_mask]
+
+    if s.empty:
+        raise ValueError(
+            "No valid sentiment labels found. "
+            "Inspect the sentiment column in your CSV."
+        )
+
+    print("\nOriginal sentiment distribution:")
+    print(s.value_counts(dropna=False))
+
+    # Standard text labels
+    string_mapping = {
+        "negative": 0,
+        "neutral": 1,
+        "positive": 2
+    }
+
+    unique_values = set(s.unique())
+
+    if unique_values.issubset(set(string_mapping)):
+
+        y = s.map(string_mapping)
+
+        # Handle binary datasets
+        if 1 not in y.values:
+            LABELS_USED = ["Negative", "Positive"]
+            y = y.map({0: 0, 2: 1})
+
         else:
-            # heuristic mapping based on keywords
-            def map_str(v):
-                if "neg" in v:
-                    return 0
-                if "pos" in v:
-                    return 2
-                if "neu" in v:
-                    return 1
-                if v in {"0", "-1"}:
-                    return 0
-                if v in {"1"}:
-                    return 1
-                if v in {"2", "4"}:
-                    return 2
-                return np.nan
-            y = s.map(map_str)
-            vals = sorted(pd.Series(y.dropna().unique()).astype(int).tolist())
-            if vals == [0, 2]:
-                y = y.map({0: 0, 2: 1}); labels = ["Negative", "Positive"]
-            elif vals == [0, 1, 2]:
-                labels = ["Negative", "Neutral", "Positive"]
-            else:
-                # fallback to binary if unsure
-                y = y.map(lambda z: 0 if z == 0 else (1 if z in {1,2} else np.nan))
-                labels = ["Negative", "Positive"]
+            LABELS_USED = LABELS
+
     else:
-        s = pd.to_numeric(series, errors="coerce")
-        uniq = sorted(pd.Series(s.dropna().unique()).astype(int).tolist())
-        if set(uniq) == {-1, 0, 1}:
-            y = s.map({-1: 0, 0: 1, 1: 2}); labels = ["Negative", "Neutral", "Positive"]
-        elif set(uniq) == {0, 2, 4}:
-            y = s.map({0: 0, 2: 1, 4: 2}); labels = ["Negative", "Neutral", "Positive"]
-        elif set(uniq) == {0, 1, 2}:
-            y = s; labels = ["Negative", "Neutral", "Positive"]
-        elif set(uniq) == {0, 1}:
-            y = s; labels = ["Negative", "Positive"]
-        else:
-            if len(uniq) == 2:
-                remap = {uniq[0]: 0, uniq[1]: 1}; y = s.map(remap); labels = ["Negative", "Positive"]
-            elif len(uniq) >= 3:
-                remap = {uniq[0]: 0, uniq[1]: 1, uniq[-1]: 2}; y = s.map(remap); labels = ["Negative", "Neutral", "Positive"]
-            else:
-                raise ValueError(f"Unusable label set: {uniq}")
-    mask = y.notna()
-    return y[mask].astype(int), labels, mask
 
-# ---------------- Load data ----------------
-data = pd.read_csv("Twitter_Data.csv")
+        # Numeric labels
+        numeric = pd.to_numeric(s, errors="coerce")
+
+        if numeric.isna().any():
+            raise ValueError(
+                "Unknown sentiment values: "
+                f"{s[numeric.isna()].unique().tolist()}"
+            )
+
+        unique_values = sorted(numeric.unique().tolist())
+
+        if unique_values == [-1, 0, 1]:
+
+            y = numeric.map({
+                -1: 0,
+                0: 1,
+                1: 2
+            })
+
+            LABELS_USED = LABELS
+
+        elif unique_values == [0, 1, 2]:
+
+            y = numeric
+
+            LABELS_USED = LABELS
+
+        elif unique_values == [0, 2, 4]:
+
+            y = numeric.map({
+                0: 0,
+                2: 1,
+                4: 2
+            })
+
+            LABELS_USED = LABELS
+
+        elif unique_values == [0, 1]:
+
+            y = numeric
+
+            LABELS_USED = ["Negative", "Positive"]
+
+        else:
+
+            raise ValueError(
+                f"Unsupported sentiment labels: {unique_values}"
+            )
+
+    y = y.astype(int)
+
+    return y, LABELS_USED
+
+
+# =====================================================
+# LOAD DATASET
+# =====================================================
+
+print("\nLoading Twitter dataset...")
+
+if not os.path.exists(CSV_FILE):
+    raise FileNotFoundError(
+        f"Dataset not found: {CSV_FILE}"
+    )
+
+data = pd.read_csv(CSV_FILE)
+
+print("\nDataset shape:", data.shape)
 print("CSV columns:", data.columns.tolist())
 
-text_col = pick_column(data, TEXT_CANDIDATES, kind="text")
-label_col = pick_column(data, LABEL_CANDIDATES, kind="label")
-print(f"Using text column  : {text_col}")
-print(f"Using label column : {label_col}")
+text_col = pick_column(
+    data,
+    TEXT_CANDIDATES,
+    "text"
+)
 
-# Clean text into a local Series (do NOT assume data['clean_text'] exists)
-clean_text = clean_text_series(data[text_col])
+label_col = pick_column(
+    data,
+    LABEL_CANDIDATES,
+    "label"
+)
 
-# Map labels
-y_int, LABELS, valid_mask = map_labels(data[label_col])
+print("\nUsing text column:", text_col)
+print("Using label column:", label_col)
 
-# Align text and labels on valid rows only
-X = clean_text.loc[valid_mask.index[valid_mask]]
-y = y_int
 
-if X.empty or y.empty:
-    raise ValueError("After preprocessing, no valid samples remained. Check your CSV.")
+# =====================================================
+# PREPROCESS DATA
+# =====================================================
 
-# ---------------- Split ----------------
-# Use stratify only when each class has at least 2 examples
-counts = y.value_counts()
-can_stratify = (counts.min() >= 2) and (len(counts) >= 2)
+data = data[[text_col, label_col]].copy()
+
+data["clean_text"] = data[text_col].apply(clean_text)
+
+# Remove rows with empty text
+data = data[data["clean_text"].str.len() > 0].copy()
+
+# Map sentiment labels
+data["label"], LABELS_USED = map_labels(
+    data[label_col]
+)
+
+# Drop any invalid rows
+data = data.dropna(subset=["clean_text", "label"])
+
+data["label"] = data["label"].astype(int)
+
+X = data["clean_text"]
+y = data["label"]
+
+print("\nProcessed dataset shape:", data.shape)
+
+print("\nFinal sentiment distribution:")
+
+for index, label in enumerate(LABELS_USED):
+    print(
+        f"{label}:",
+        int((y == index).sum())
+    )
+
+if len(data) < 10:
+    raise ValueError(
+        "Insufficient valid samples for model training."
+    )
+
+if y.nunique() < 2:
+    raise ValueError(
+        "At least two sentiment classes are required."
+    )
+
+
+# =====================================================
+# TRAIN TEST SPLIT
+# =====================================================
+
+class_counts = y.value_counts()
+
+can_stratify = (
+    class_counts.min() >= 2
+    and len(class_counts) >= 2
+)
 
 X_train, X_test, y_train, y_test = train_test_split(
-    X, y,
+    X,
+    y,
     test_size=0.2,
-    random_state=42,
+    random_state=RANDOM_STATE,
     stratify=y if can_stratify else None
 )
 
-# ---------------- Tokenize ----------------
-tokenizer = Tokenizer(num_words=NUM_WORDS)
+print("\nTraining samples:", len(X_train))
+print("Testing samples:", len(X_test))
+
+
+# =====================================================
+# TOKENIZATION
+# =====================================================
+
+tokenizer = Tokenizer(
+    num_words=NUM_WORDS,
+    oov_token="<OOV>"
+)
+
 tokenizer.fit_on_texts(X_train)
 
 X_train_seq = tokenizer.texts_to_sequences(X_train)
-X_test_seq  = tokenizer.texts_to_sequences(X_test)
+X_test_seq = tokenizer.texts_to_sequences(X_test)
 
-X_train_pad = pad_sequences(X_train_seq, maxlen=MAX_LEN, padding="post", truncating="pre")
-X_test_pad  = pad_sequences(X_test_seq,  maxlen=MAX_LEN, padding="post", truncating="pre")
+X_train_pad = pad_sequences(
+    X_train_seq,
+    maxlen=MAX_LEN,
+    padding="post",
+    truncating="post"
+)
 
-num_classes = len(sorted(y.unique()))
-y_train_oh = tf.keras.utils.to_categorical(y_train, num_classes=num_classes)
-y_test_oh  = tf.keras.utils.to_categorical(y_test,  num_classes=num_classes)
+X_test_pad = pad_sequences(
+    X_test_seq,
+    maxlen=MAX_LEN,
+    padding="post",
+    truncating="post"
+)
 
-# ---------------- Model ----------------
-model = tf.keras.Sequential([
-    Embedding(input_dim=NUM_WORDS, output_dim=100, input_length=MAX_LEN),
+num_classes = len(LABELS_USED)
+
+y_train_oh = tf.keras.utils.to_categorical(
+    y_train,
+    num_classes=num_classes
+)
+
+y_test_oh = tf.keras.utils.to_categorical(
+    y_test,
+    num_classes=num_classes
+)
+
+
+# =====================================================
+# BUILD LSTM MODEL
+# =====================================================
+
+model = Sequential([
+
+    tf.keras.Input(shape=(MAX_LEN,)),
+
+    Embedding(
+        input_dim=NUM_WORDS,
+        output_dim=100
+    ),
+
     LSTM(128),
-    Dense(64, activation="relu"),
-    Dropout(0.5),
-    Dense(num_classes, activation="softmax")
-])
-model.compile(optimizer="adam", loss="categorical_crossentropy", metrics=["accuracy"])
 
-# ---------------- Train ----------------
-model.fit(
-    X_train_pad, y_train_oh,
+    Dense(64, activation="relu"),
+
+    Dropout(0.5),
+
+    Dense(
+        num_classes,
+        activation="softmax"
+    )
+
+])
+
+model.compile(
+    optimizer="adam",
+    loss="categorical_crossentropy",
+    metrics=["accuracy"]
+)
+
+print("\nModel architecture:")
+
+model.summary()
+
+
+# =====================================================
+# TRAIN MODEL
+# =====================================================
+
+print("\nStarting model training...\n")
+
+history = model.fit(
+    X_train_pad,
+    y_train_oh,
     epochs=EPOCHS,
     batch_size=BATCH_SIZE,
     validation_data=(X_test_pad, y_test_oh),
     verbose=1
 )
 
-# ---------------- Save artifacts ----------------
-model.save("sentiment_model.keras")  # modern Keras format (avoid .h5)
-with open("tokenizer_word_index.json", "w") as f:
-    json.dump(tokenizer.word_index, f)
-with open("config.json", "w") as f:
+
+# =====================================================
+# MODEL EVALUATION
+# =====================================================
+
+print("\nEvaluating model...")
+
+loss, accuracy = model.evaluate(
+    X_test_pad,
+    y_test_oh,
+    verbose=0
+)
+
+print(f"\nTest Loss: {loss:.4f}")
+print(f"Test Accuracy: {accuracy:.4f}")
+
+predictions = model.predict(
+    X_test_pad,
+    verbose=0
+)
+
+y_pred = np.argmax(predictions, axis=1)
+
+print("\nClassification Report:\n")
+
+print(
+    classification_report(
+        y_test,
+        y_pred,
+        labels=list(range(num_classes)),
+        target_names=LABELS_USED,
+        zero_division=0
+    )
+)
+
+print("\nConfusion Matrix:\n")
+
+print(
+    confusion_matrix(
+        y_test,
+        y_pred,
+        labels=list(range(num_classes))
+    )
+)
+
+
+# =====================================================
+# SAVE MODEL AND ARTIFACTS
+# =====================================================
+
+print("\nSaving model...")
+
+model.save(MODEL_FILE)
+
+with open(TOKENIZER_FILE, "w", encoding="utf-8") as f:
+
     json.dump(
-        {"num_words": NUM_WORDS, "max_length": MAX_LEN, "labels": LABELS},
+        tokenizer.word_index,
+        f,
+        ensure_ascii=False,
+        indent=2
+    )
+
+config = {
+    "num_words": NUM_WORDS,
+    "max_length": MAX_LEN,
+    "labels": LABELS_USED,
+    "num_classes": num_classes,
+    "tensorflow_version": tf.__version__
+}
+
+with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+
+    json.dump(
+        config,
         f,
         indent=2
     )
 
-print("Done. Saved: sentiment_model.keras, tokenizer_word_index.json, config.json")
+
+# =====================================================
+# COMPLETION
+# =====================================================
+
+print("\n" + "=" * 50)
+
+print("TRAINING COMPLETED SUCCESSFULLY!")
+
+print("=" * 50)
+
+print("\nSaved files:")
+
+print("1.", MODEL_FILE)
+print("2.", TOKENIZER_FILE)
+print("3.", CONFIG_FILE)
+
+print("\nFinal Test Accuracy:", round(accuracy * 100, 2), "%")
